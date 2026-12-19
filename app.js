@@ -118,6 +118,24 @@ async function pgFetch(path, { method = 'GET', body, accessToken, extraHeaders =
     return data;
 }
 
+async function callManageUsers(action, payload = {}) {
+    const run = (tok) => fetch(`${API_BASE}/functions/v1/manage-users`, {
+        method: 'POST',
+        headers: { 'apikey': ANON_KEY, 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ...payload }),
+    });
+    const tok = window.__cfApp ? window.__cfApp.token : null;
+    let res = await run(tok);
+    if (res.status === 401) {
+        const fresh = await refreshAccessToken(tok);
+        if (fresh) res = await run(fresh);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 404) throw new Error('الدالة السحابية manage-users غير منشورة بعد في Supabase');
+    if (!res.ok) throw new Error(data.error || data.message || 'تعذّر تنفيذ العملية');
+    return data;
+}
+
 function pgRpc(fnName, params, accessToken) {
     return pgFetch(`rpc/${fnName}`, { method: 'POST', body: params, accessToken });
 }
@@ -351,6 +369,7 @@ class ClinicApp {
         if (page === 'patient-detail') this.loadPatientDetail();
         if (page === 'invoices') this.loadInvoices();
         if (page === 'reports') this.loadReports();
+        if (page === 'team') this.loadTeam();
     }
 
     // ---------- Dashboard ----------
@@ -1276,6 +1295,99 @@ class ClinicApp {
         }
     }
 
+    // ---------- الفريق ----------
+    renderTeamPage() {
+        return `
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div class="lg:col-span-1">
+                    <div class="bg-white p-5 rounded-xl shadow-sm border border-gray-100">
+                        <h2 class="font-bold text-gray-800 mb-1">إضافة موظف</h2>
+                        <p class="text-xs text-gray-500 mb-4">يدخل بالإيميل والباسورد اللي تحددهم هنا.</p>
+                        <form id="staff-form" class="space-y-3">
+                            <input name="full_name" placeholder="اسم الموظف" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                            <select name="role" class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                                <option value="receptionist">استقبال / سكرتارية</option>
+                                <option value="nurse">ممرض / ممرضة</option>
+                                <option value="doctor">طبيب</option>
+                            </select>
+                            <input name="email" type="email" placeholder="الإيميل" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                            <input name="password" type="text" placeholder="الباسورد (8 أحرف على الأقل)" required minlength="8" class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                            <button type="submit" class="w-full bg-blue-600 text-white py-2.5 rounded-lg hover:bg-blue-700">إضافة</button>
+                        </form>
+                    </div>
+                </div>
+                <div class="lg:col-span-2">
+                    <h2 class="font-bold text-gray-800 mb-4">أعضاء الفريق</h2>
+                    <div id="team-list"><p class="text-gray-400 text-center py-8">جاري التحميل...</p></div>
+                </div>
+            </div>
+        `;
+    }
+
+    async loadTeam() {
+        const box = document.getElementById('team-list');
+        if (!box) return;
+        const roleLabels = { admin: 'مدير العيادة', doctor: 'طبيب', nurse: 'ممرض/ة', receptionist: 'استقبال' };
+        try {
+            const res = await callManageUsers('list_staff');
+            const staff = res.staff || [];
+            box.innerHTML = staff.length ? staff.map(m => `
+                <div class="bg-white p-4 rounded-xl shadow-sm border border-gray-100 mb-3">
+                    <div class="flex justify-between items-start gap-2">
+                        <div class="min-w-0">
+                            <h3 class="font-bold text-gray-800 truncate">${esc(m.full_name || '-')}</h3>
+                            <p class="text-xs text-gray-500 truncate">${esc(m.email)}</p>
+                        </div>
+                        <div class="flex flex-col items-end gap-1">
+                            <span class="text-xs px-2 py-1 rounded-full bg-blue-50 text-blue-700 whitespace-nowrap">${esc(roleLabels[m.role] || m.role)}</span>
+                            ${m.banned ? '<span class="text-xs px-2 py-1 rounded-full bg-red-50 text-red-600">موقوف</span>' : ''}
+                        </div>
+                    </div>
+                    ${m.role === 'admin' ? '' : `
+                    <div class="flex flex-wrap gap-2 mt-3">
+                        <button data-act="pwd" data-id="${m.id}" data-name="${esc(m.full_name || '')}" class="staff-act text-xs bg-amber-500 text-white px-3 py-1.5 rounded-lg">🔑 تغيير الباسورد</button>
+                        <button data-act="ban" data-id="${m.id}" data-banned="${m.banned ? '1' : '0'}" class="staff-act text-xs ${m.banned ? 'bg-green-600' : 'bg-gray-500'} text-white px-3 py-1.5 rounded-lg">${m.banned ? '▶️ تفعيل' : '⏸️ إيقاف'}</button>
+                    </div>`}
+                </div>`).join('') : '<p class="text-gray-400 text-center py-8">لا يوجد أعضاء</p>';
+            box.querySelectorAll('.staff-act').forEach(btn => btn.addEventListener('click', () => this.staffAction(btn)));
+        } catch (e) {
+            box.innerHTML = `<p class="text-red-500 text-sm">${esc(e.message)}</p>`;
+        }
+    }
+
+    async createStaff(event) {
+        event.preventDefault();
+        const f = new FormData(event.target);
+        try {
+            await callManageUsers('create_staff', {
+                full_name: f.get('full_name'),
+                role: f.get('role'),
+                email: (f.get('email') || '').trim(),
+                password: f.get('password'),
+            });
+            showMessage('تمت إضافة الموظف', 'success');
+            event.target.reset();
+            this.loadTeam();
+        } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
+    }
+
+    async staffAction(btn) {
+        try {
+            if (btn.dataset.act === 'pwd') {
+                const pw = prompt('اكتب الباسورد الجديد لـ ' + (btn.dataset.name || 'الموظف') + ' (8 أحرف على الأقل):');
+                if (!pw) return;
+                await callManageUsers('reset_password', { user_id: btn.dataset.id, password: pw.trim() });
+                showMessage('تم تغيير الباسورد', 'success');
+            } else {
+                const willBan = btn.dataset.banned !== '1';
+                if (willBan && !confirm('إيقاف هذا الموظف؟ مش هيقدر يدخل لحد ما تفعّله.')) return;
+                await callManageUsers('set_staff_banned', { user_id: btn.dataset.id, banned: willBan });
+                showMessage(willBan ? 'تم إيقاف الموظف' : 'تم تفعيل الموظف', 'success');
+                this.loadTeam();
+            }
+        } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
+    }
+
     // ---------- إعدادات العيادة ----------
     renderSettingsPage() {
         const c = this.clinic || {};
@@ -1390,6 +1502,7 @@ class ClinicApp {
                     <button data-act="extend" data-months="12" data-id="${c.id}" class="admin-act text-xs bg-green-600 text-white px-3 py-1.5 rounded-lg">+ سنة</button>
                     <button data-act="edit" data-id="${c.id}" class="admin-act text-xs bg-blue-600 text-white px-3 py-1.5 rounded-lg">✏️ تعديل</button>
                     <button data-act="toggle" data-id="${c.id}" class="admin-act text-xs ${c.is_active === false ? 'bg-blue-600' : 'bg-gray-500'} text-white px-3 py-1.5 rounded-lg">${c.is_active === false ? '▶️ تفعيل' : '⏸️ إيقاف'}</button>
+                    <button data-act="pwd" data-id="${c.id}" class="admin-act text-xs bg-amber-500 text-white px-3 py-1.5 rounded-lg">🔑 باسورد الدكتور</button>
                     <button data-act="cancel" data-id="${c.id}" class="admin-act text-xs bg-red-600 text-white px-3 py-1.5 rounded-lg">⛔ إلغاء الاشتراك</button>
                 </div>
                 <div class="admin-edit-slot" data-slot="${c.id}"></div>
@@ -1412,6 +1525,15 @@ class ClinicApp {
             }
             end = addMonthsYMD(base, parseInt(btn.dataset.months, 10));
             active = true;
+        } else if (btn.dataset.act === 'pwd') {
+            if (!c.doctor_id) { showMessage('لا يوجد دكتور مرتبط بهذه العيادة (شغّل update_02.sql)', 'error'); return; }
+            const pw = prompt('الباسورد الجديد للدكتور ' + (c.doctor_name || '') + ' (8 أحرف على الأقل):');
+            if (!pw) return;
+            try {
+                await callManageUsers('reset_password', { user_id: c.doctor_id, password: pw.trim() });
+                showMessage('تم تغيير باسورد الدكتور', 'success');
+            } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
+            return;
         } else if (btn.dataset.act === 'edit') {
             this.showAdminEditForm(c);
             return;
@@ -1468,6 +1590,14 @@ class ClinicApp {
         event.preventDefault();
         const f = new FormData(event.target);
         try {
+            const pw = (f.get('doctor_password') || '').trim();
+            if (pw) {
+                try {
+                    await callManageUsers('create_user', { email: (f.get('doctor_email') || '').trim(), password: pw });
+                } catch (err) {
+                    if (!/already|registered|exists|مسجل/i.test(err.message)) throw err;
+                }
+            }
             await pgRpc('admin_create_clinic', {
                 p_clinic_name: f.get('clinic_name'),
                 p_specialty: f.get('specialty'),
@@ -1497,7 +1627,7 @@ class ClinicApp {
                     <div id="admin-stats" class="grid grid-cols-3 gap-3"></div>
                     <div class="bg-white p-4 rounded-xl shadow-sm border border-gray-100">
                         <h2 class="font-bold text-gray-800 mb-1">➕ فتح عيادة جديدة</h2>
-                        <p class="text-xs text-gray-500 mb-3">أنشئ حساب الدكتور أولًا من Supabase ← Authentication ← Add user (إيميل وباسورد)، ثم اكتب نفس الإيميل هنا.</p>
+                        <p class="text-xs text-gray-500 mb-3">اكتب إيميل الدكتور وباسورد له وهيتعمل الحساب تلقائيًا. لو الحساب موجود بالفعل سيب الباسورد فاضي.</p>
                         <form id="admin-clinic-form" class="space-y-3">
                             <input name="clinic_name" placeholder="اسم العيادة" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
                             <select name="specialty" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
@@ -1509,7 +1639,8 @@ class ClinicApp {
                                 <option value="general">🏥 عيادة عامة (كل الوحدات)</option>
                             </select>
                             <input name="doctor_name" placeholder="اسم الدكتور" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
-                            <input name="doctor_email" type="email" placeholder="إيميل الدكتور (نفس إيميل حسابه)" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                            <input name="doctor_email" type="email" placeholder="إيميل الدكتور" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                            <input name="doctor_password" type="text" placeholder="باسورد الدكتور (8 أحرف على الأقل)" minlength="8" class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
                             <label class="text-xs text-gray-500">نهاية الاشتراك</label>
                             <input name="end" type="date" value="${defEnd}" class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
                             <button type="submit" class="w-full bg-slate-700 text-white py-2.5 rounded-lg hover:bg-slate-800">فتح العيادة</button>
@@ -1562,6 +1693,7 @@ class ClinicApp {
             : cp === 'appointments' ? 'المواعيد'
             : cp === 'invoices' ? 'الفواتير'
             : cp === 'reports' ? 'التقارير'
+            : cp === 'team' ? 'الفريق'
             : cp === 'settings' ? 'إعدادات العيادة' : '';
 
         app.innerHTML = `
@@ -1596,7 +1728,7 @@ class ClinicApp {
                             ${navBtn('patients', '👥', 'المرضى', ['patients', 'patient-detail'].includes(cp))}
                             ${navBtn('appointments', '📅', 'المواعيد', cp === 'appointments')}
                             ${navBtn('invoices', '💰', 'الفواتير', cp === 'invoices')}
-                            ${this.profile.role === 'admin' ? navBtn('reports', '📈', 'التقارير', cp === 'reports') + navBtn('settings', '⚙️', 'إعدادات العيادة', cp === 'settings') : ''}
+                            ${this.profile.role === 'admin' ? navBtn('reports', '📈', 'التقارير', cp === 'reports') + navBtn('team', '🧑‍⚕️', 'الفريق', cp === 'team') + navBtn('settings', '⚙️', 'إعدادات العيادة', cp === 'settings') : ''}
                         </nav>
                         <div class="p-4 border-t border-gray-100">
                             <div class="flex items-center gap-3 mb-3">
@@ -1688,6 +1820,8 @@ class ClinicApp {
         if (apptForm) apptForm.addEventListener('submit', (e) => this.createAppointment(e));
         const invoiceForm = document.getElementById('invoice-form');
         if (invoiceForm) invoiceForm.addEventListener('submit', (e) => this.createInvoice(e));
+        const staffForm = document.getElementById('staff-form');
+        if (staffForm) staffForm.addEventListener('submit', (e) => this.createStaff(e));
         const settingsForm = document.getElementById('settings-form');
         if (settingsForm) settingsForm.addEventListener('submit', (e) => this.saveClinicSettings(e));
         const searchBox = document.getElementById('patient-search-box');
@@ -1701,6 +1835,7 @@ class ClinicApp {
             case 'patient-detail': return this.renderPatientDetailPage();
             case 'invoices': return this.renderInvoicesPage();
             case 'reports': return this.renderReportsPage();
+            case 'team': return this.renderTeamPage();
             case 'settings': return this.renderSettingsPage();
             default: return this.renderDashboard();
         }
