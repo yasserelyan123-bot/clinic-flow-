@@ -75,17 +75,40 @@ async function getAuthUser(accessToken) {
     return res.json();
 }
 
+let __refreshPromise = null;
+async function refreshAccessToken(oldToken) {
+    const stored = loadStoredSession();
+    if (stored && stored.access_token && stored.access_token !== oldToken) return stored.access_token;
+    if (!stored || !stored.refresh_token) return null;
+    if (!__refreshPromise) {
+        __refreshPromise = authRequest('token?grant_type=refresh_token', { refresh_token: stored.refresh_token })
+            .then(fresh => {
+                saveSession(fresh);
+                if (window.__cfApp) window.__cfApp.session = fresh;
+                return fresh.access_token;
+            })
+            .catch(() => null)
+            .finally(() => { __refreshPromise = null; });
+    }
+    return __refreshPromise;
+}
+
 async function pgFetch(path, { method = 'GET', body, accessToken, extraHeaders = {} } = {}) {
-    const res = await fetch(`${API_BASE}/rest/v1/${path}`, {
+    const send = (tok) => fetch(`${API_BASE}/rest/v1/${path}`, {
         method,
         headers: {
             'apikey': ANON_KEY,
-            'Authorization': 'Bearer ' + accessToken,
+            'Authorization': 'Bearer ' + tok,
             'Content-Type': 'application/json',
             ...extraHeaders,
         },
         body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+    let res = await send(accessToken);
+    if (res.status === 401) {
+        const fresh = await refreshAccessToken(accessToken);
+        if (fresh) res = await send(fresh);
+    }
     const text = await res.text();
     const data = text ? JSON.parse(text) : null;
     if (!res.ok) {
@@ -133,6 +156,7 @@ class ClinicApp {
         this.profile = null;
         this.clinic = null;
         this.currentPage = 'login';
+        window.__cfApp = this;
         this.selectedPatient = null;
         this.isAdmin = false;
         this._adminClinics = [];
@@ -326,6 +350,7 @@ class ClinicApp {
         if (page === 'appointments') this.loadAppointments();
         if (page === 'patient-detail') this.loadPatientDetail();
         if (page === 'invoices') this.loadInvoices();
+        if (page === 'reports') this.loadReports();
     }
 
     // ---------- Dashboard ----------
@@ -972,22 +997,8 @@ class ClinicApp {
     // ---------- Appointments ----------
     async loadAppointments() {
         try {
-            const data = await pgFetch('appointments?select=*,patients(name)&order=start_time.asc', { accessToken: this.token });
-            const container = document.getElementById('appointments-list');
-            if (container) {
-                container.innerHTML = (data && data.length)
-                    ? data.map(a => `
-                        <div class="bg-white p-4 rounded-xl shadow-sm border border-gray-100 mb-3">
-                            <div class="flex justify-between items-center">
-                                <div>
-                                    <h3 class="font-bold text-gray-800">${esc(a.patients?.name || 'مريض')}</h3>
-                                    <p class="text-sm text-gray-500">${new Date(a.start_time).toLocaleString('ar-EG')}</p>
-                                </div>
-                                <span class="bg-green-50 text-green-700 px-3 py-1 rounded-full text-xs">${esc(a.status)}</span>
-                            </div>
-                        </div>`).join('')
-                    : '<p class="text-gray-400 text-center py-10">لا توجد مواعيد بعد</p>';
-            }
+            this._appointments = (await pgFetch('appointments?select=*,patients(name)&order=start_time.asc', { accessToken: this.token })) || [];
+            this.renderAppointments();
         } catch (e) { showMessage('تعذّر تحميل المواعيد: ' + e.message, 'error'); }
 
         try {
@@ -996,6 +1007,41 @@ class ClinicApp {
             const list = document.getElementById('appointment-patient-list');
             if (list) list.innerHTML = this._patientsCache.map(p => `<option value="${esc(p.name)} (${esc(p.patient_number)})" data-id="${p.id}">`).join('');
         } catch (e) { console.error(e); }
+    }
+
+    renderAppointments() {
+        const container = document.getElementById('appointments-list');
+        const tabs = document.getElementById('appt-tabs');
+        if (!container) return;
+        const filter = this._apptFilter || 'upcoming';
+        const all = this._appointments || [];
+        const today = new Date(); today.setHours(0, 0, 0, 0);
+        const tomorrow = new Date(today); tomorrow.setDate(tomorrow.getDate() + 1);
+        const tests = {
+            today: a => { const d = new Date(a.start_time); return d >= today && d < tomorrow; },
+            upcoming: a => new Date(a.start_time) >= today,
+            past: a => new Date(a.start_time) < today,
+            all: () => true,
+        };
+        let list = all.filter(tests[filter] || tests.all);
+        if (filter === 'past') list = list.slice().reverse();
+        const typeLabels = { new: 'كشف جديد', followup: 'متابعة', anc: 'متابعة حمل', chronic_followup: 'متابعة مرض مزمن' };
+        if (tabs) {
+            tabs.innerHTML = [['today', 'اليوم'], ['upcoming', 'القادمة'], ['past', 'السابقة'], ['all', 'الكل']].map(([k, l]) =>
+                `<button data-filter="${k}" class="appt-tab px-3 py-1.5 rounded-full text-xs ${k === filter ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 border border-gray-200'}">${l} (${all.filter(tests[k]).length})</button>`).join('');
+            tabs.querySelectorAll('.appt-tab').forEach(b => b.addEventListener('click', () => { this._apptFilter = b.dataset.filter; this.renderAppointments(); }));
+        }
+        container.innerHTML = list.length ? list.map(a => `
+            <div class="bg-white p-4 rounded-xl shadow-sm border border-gray-100 mb-3">
+                <div class="flex justify-between items-center">
+                    <div>
+                        <h3 class="font-bold text-gray-800">${esc(a.patients?.name || 'مريض')}</h3>
+                        <p class="text-sm text-gray-500">${new Date(a.start_time).toLocaleString('ar-EG')}</p>
+                        ${a.type ? `<p class="text-xs text-gray-400 mt-0.5">${esc(typeLabels[a.type] || a.type)}</p>` : ''}
+                    </div>
+                    <span class="bg-green-50 text-green-700 px-3 py-1 rounded-full text-xs">${esc(a.status)}</span>
+                </div>
+            </div>`).join('') : '<p class="text-gray-400 text-center py-10">لا توجد مواعيد في هذا القسم</p>';
     }
 
     async createAppointment(event) {
@@ -1027,6 +1073,7 @@ class ClinicApp {
     async loadInvoices() {
         try {
             const data = await pgFetch('invoices?select=*,patients(name,patient_number)&order=created_at.desc', { accessToken: this.token });
+            this._invoices = data || [];
             const container = document.getElementById('invoices-list');
             if (!container) return;
             const statusLabels = { draft: 'مسودة', issued: 'صادرة', paid: 'مدفوعة', partially_paid: 'مدفوعة جزئيًا', cancelled: 'ملغاة' };
@@ -1044,11 +1091,21 @@ class ClinicApp {
                                 <span class="text-xs bg-${statusColors[inv.status] || 'gray'}-50 text-${statusColors[inv.status] || 'gray'}-700 px-2 py-1 rounded-full">${statusLabels[inv.status] || inv.status}</span>
                             </div>
                         </div>
-                        ${inv.status !== 'paid' && inv.status !== 'cancelled' ? `<button data-iid="${inv.id}" class="mark-paid-btn text-xs text-green-600 hover:underline mt-2">✓ تحديد كمدفوعة</button>` : ''}
+                        <div class="flex flex-wrap gap-4 mt-2">
+                            ${inv.status !== 'paid' && inv.status !== 'cancelled' ? `<button data-iid="${inv.id}" class="mark-paid-btn text-xs text-green-600 hover:underline">✓ تحديد كمدفوعة</button>` : ''}
+                            <button data-iid="${inv.id}" class="print-inv-btn text-xs text-blue-600 hover:underline">🖨️ طباعة</button>
+                            ${inv.status !== 'paid' && inv.status !== 'cancelled' ? `<button data-iid="${inv.id}" class="cancel-inv-btn text-xs text-red-600 hover:underline">✕ إلغاء الفاتورة</button>` : ''}
+                        </div>
                     </div>`).join('')
                 : '<p class="text-gray-400 text-center py-10">لا توجد فواتير بعد</p>';
             container.querySelectorAll('.mark-paid-btn').forEach(btn => {
                 btn.addEventListener('click', () => this.markInvoicePaid(btn.dataset.iid));
+            });
+            container.querySelectorAll('.print-inv-btn').forEach(btn => {
+                btn.addEventListener('click', () => this.printInvoice(btn.dataset.iid));
+            });
+            container.querySelectorAll('.cancel-inv-btn').forEach(btn => {
+                btn.addEventListener('click', () => this.cancelInvoice(btn.dataset.iid));
             });
         } catch (e) { showMessage('تعذّر تحميل الفواتير: ' + e.message, 'error'); }
 
@@ -1087,11 +1144,195 @@ class ClinicApp {
         } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
     }
 
+    async cancelInvoice(invoiceId) {
+        if (!confirm('إلغاء هذه الفاتورة؟')) return;
+        try {
+            await pgFetch(`invoices?id=eq.${invoiceId}`, { method: 'PATCH', body: { status: 'cancelled' }, accessToken: this.token });
+            showMessage('تم إلغاء الفاتورة', 'success');
+            this.loadInvoices();
+        } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
+    }
+
+    printInvoice(invoiceId) {
+        const inv = (this._invoices || []).find(x => String(x.id) === String(invoiceId));
+        if (!inv) return;
+        const c = this.clinic || {};
+        const statusLabels = { draft: 'مسودة', issued: 'صادرة', paid: 'مدفوعة', partially_paid: 'مدفوعة جزئيًا', cancelled: 'ملغاة' };
+        const money = (v) => Number(v || 0).toFixed(2) + ' ج.م';
+        const number = inv.invoice_number || String(inv.id).slice(0, 8);
+        const html = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>فاتورة ${esc(number)}</title>
+            <style>
+                body{font-family:Tahoma,Arial,sans-serif;margin:0;padding:24px;color:#111}
+                .box{max-width:600px;margin:0 auto;border:1px solid #ddd;border-radius:8px;padding:24px}
+                h1{margin:0 0 4px;font-size:22px} .muted{color:#666;font-size:13px;margin:2px 0}
+                hr{border:none;border-top:1px solid #ddd;margin:16px 0}
+                table{width:100%;border-collapse:collapse;font-size:15px} td{padding:8px 0}
+                td:last-child{text-align:left} .total td{border-top:2px solid #111;font-weight:bold;font-size:17px}
+                .badge{display:inline-block;border:1px solid #999;border-radius:12px;padding:2px 10px;font-size:12px}
+                @media print{body{padding:0}.box{border:none}}
+            </style></head><body><div class="box">
+            <h1>${esc(c.name || 'العيادة')}</h1>
+            ${c.phone ? `<p class="muted">هاتف: ${esc(c.phone)}</p>` : ''}
+            ${c.address ? `<p class="muted">${esc(c.address)}</p>` : ''}
+            <hr>
+            <p class="muted">فاتورة رقم: <b>${esc(number)}</b> &nbsp; <span class="badge">${esc(statusLabels[inv.status] || inv.status)}</span></p>
+            <p class="muted">التاريخ: ${fmtDate(inv.created_at)}</p>
+            <p>المريض: <b>${esc(inv.patients?.name || '-')}</b> &nbsp; <span class="muted">رقم الملف: ${esc(inv.patients?.patient_number || '-')}</span></p>
+            <hr>
+            <table>
+                <tr><td>قيمة الخدمة</td><td>${money(inv.total_amount)}</td></tr>
+                <tr><td>الخصم</td><td>${money(inv.discount)}</td></tr>
+                <tr><td>الضريبة</td><td>${money(inv.tax)}</td></tr>
+                <tr class="total"><td>الإجمالي</td><td>${money(inv.grand_total)}</td></tr>
+            </table>
+            <hr><p class="muted" style="text-align:center">شكرًا لزيارتكم</p>
+            </div></body></html>`;
+        const w = window.open('', '_blank');
+        if (!w) { showMessage('المتصفح منع نافذة الطباعة، اسمح بالنوافذ المنبثقة لهذا الموقع', 'error'); return; }
+        w.document.open();
+        w.document.write(html);
+        w.document.close();
+        setTimeout(() => { try { w.focus(); w.print(); } catch (e) { console.error(e); } }, 400);
+    }
+
     async markInvoicePaid(invoiceId) {
         try {
             await pgFetch(`invoices?id=eq.${invoiceId}`, { method: 'PATCH', body: { status: 'paid' }, accessToken: this.token });
             showMessage('تم تحديد الفاتورة كمدفوعة', 'success');
             this.loadInvoices();
+        } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
+    }
+
+    // ---------- التقارير ----------
+    renderReportsPage() {
+        return `
+            <div id="reports-content"><p class="text-gray-400 text-center py-10">جاري تحميل التقارير...</p></div>
+        `;
+    }
+
+    async loadReports() {
+        const el = document.getElementById('reports-content');
+        if (!el) return;
+        const token = this.token;
+        const theme = this.specialtyTheme;
+        const now = new Date();
+        const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+        const sixAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1).toISOString();
+        try {
+            const [invoices, patients, visits, appts] = await Promise.all([
+                pgFetch(`invoices?select=grand_total,status,created_at&created_at=gte.${sixAgo}`, { accessToken: token }),
+                pgFetch(`patients?select=id&created_at=gte.${monthStart}`, { accessToken: token }),
+                pgFetch(`visits?select=id&created_at=gte.${monthStart}`, { accessToken: token }),
+                pgFetch(`appointments?select=id&start_time=gte.${monthStart}`, { accessToken: token }),
+            ]);
+            const months = [];
+            for (let i = 5; i >= 0; i--) {
+                const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+                months.push({ key: `${d.getFullYear()}-${d.getMonth()}`, label: d.toLocaleDateString('ar-EG', { month: 'long' }), total: 0 });
+            }
+            let outstanding = 0, outstandingCount = 0;
+            (invoices || []).forEach(inv => {
+                const d = new Date(inv.created_at);
+                const amount = Number(inv.grand_total) || 0;
+                if (inv.status === 'paid') {
+                    const m = months.find(x => x.key === `${d.getFullYear()}-${d.getMonth()}`);
+                    if (m) m.total += amount;
+                } else if (inv.status === 'issued' || inv.status === 'partially_paid') {
+                    outstanding += amount; outstandingCount++;
+                }
+            });
+            const current = months[months.length - 1].total;
+            const max = Math.max(...months.map(m => m.total), 1);
+            const fmt = (n) => Math.round(n).toLocaleString('ar-EG');
+            const card = (title, value, color) => `
+                <div class="bg-white p-4 rounded-xl shadow-md border-t-4 border-${color}-400">
+                    <h3 class="text-gray-400 text-xs mb-1">${title}</h3>
+                    <p class="text-xl md:text-2xl font-bold text-${color}-600">${value}</p>
+                </div>`;
+            el.innerHTML = `
+                <div class="grid grid-cols-2 md:grid-cols-3 gap-3 md:gap-4 mb-6">
+                    ${card('إيرادات الشهر (مدفوعة)', fmt(current) + ' ج.م', 'green')}
+                    ${card('فواتير غير مسددة (آخر 6 شهور)', fmt(outstanding) + ' ج.م · ' + outstandingCount, 'amber')}
+                    ${card('مرضى جدد هذا الشهر', (patients || []).length, 'blue')}
+                    ${card('زيارات هذا الشهر', (visits || []).length, 'violet')}
+                    ${card('مواعيد هذا الشهر', (appts || []).length, theme.color)}
+                </div>
+                <div class="bg-white p-4 md:p-5 rounded-xl shadow-md">
+                    <h2 class="font-bold text-gray-800 mb-4">الإيرادات المدفوعة - آخر 6 شهور</h2>
+                    <div class="flex items-end gap-2" style="height:170px">
+                        ${months.map(m => `
+                            <div class="flex-1 flex flex-col items-center justify-end" style="height:100%">
+                                <span class="text-[10px] text-gray-500 mb-1">${m.total ? fmt(m.total) : ''}</span>
+                                <div class="w-full rounded-t bg-${theme.color}-400" style="height:${Math.max(3, Math.round(m.total / max * 120))}px"></div>
+                                <span class="text-[10px] text-gray-500 mt-1">${m.label}</span>
+                            </div>`).join('')}
+                    </div>
+                    <p class="text-xs text-gray-400 mt-3">ملاحظة: الفواتير المدفوعة جزئيًا تُحسب ضمن غير المسددة بقيمتها الكاملة.</p>
+                </div>`;
+        } catch (e) {
+            el.innerHTML = `<p class="text-red-500 text-sm">تعذّر تحميل التقارير: ${esc(e.message)}</p>`;
+        }
+    }
+
+    // ---------- إعدادات العيادة ----------
+    renderSettingsPage() {
+        const c = this.clinic || {};
+        const theme = this.specialtyTheme;
+        let sub = 'فعّال', subColor = 'green';
+        const locked = this.subscriptionLocked;
+        if (locked) { sub = locked === 'expired' ? 'منتهي' : 'موقوف'; subColor = 'red'; }
+        let remaining = '';
+        if (c.subscription_end) {
+            const end = new Date(c.subscription_end + 'T00:00:00');
+            const today = new Date(); today.setHours(0, 0, 0, 0);
+            const days = Math.round((end - today) / 86400000);
+            remaining = days >= 0 ? ` (متبقي ${days} يوم)` : '';
+            if (days >= 0 && days <= 7) subColor = 'amber';
+        }
+        return `
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 max-w-4xl">
+                <div class="bg-white p-5 rounded-xl shadow-sm border border-gray-100">
+                    <h2 class="font-bold text-gray-800 mb-4">بيانات العيادة</h2>
+                    <form id="settings-form" class="space-y-3">
+                        <label class="text-xs text-gray-500">اسم العيادة</label>
+                        <input name="name" value="${esc(c.name || '')}" required class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                        <label class="text-xs text-gray-500">رقم الهاتف</label>
+                        <input name="phone" value="${esc(c.phone || '')}" class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                        <label class="text-xs text-gray-500">البريد الإلكتروني</label>
+                        <input name="email" type="email" value="${esc(c.email || '')}" class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                        <label class="text-xs text-gray-500">العنوان</label>
+                        <input name="address" value="${esc(c.address || '')}" class="w-full px-4 py-2.5 border border-gray-200 rounded-lg">
+                        <button type="submit" class="w-full bg-blue-600 text-white py-2.5 rounded-lg hover:bg-blue-700">حفظ</button>
+                        <p class="text-xs text-gray-400">هذه البيانات تظهر في أعلى الفاتورة المطبوعة.</p>
+                    </form>
+                </div>
+                <div class="bg-white p-5 rounded-xl shadow-sm border border-gray-100 h-fit">
+                    <h2 class="font-bold text-gray-800 mb-4">الاشتراك</h2>
+                    <p class="text-sm text-gray-600 mb-2">التخصص: ${theme.icon} ${theme.label}</p>
+                    <p class="text-sm text-gray-600 mb-2">الحالة: <span class="text-xs px-2 py-1 rounded-full bg-${subColor}-50 text-${subColor}-700">${sub}</span></p>
+                    <p class="text-sm text-gray-600 mb-4">ينتهي في: ${c.subscription_end ? fmtDate(c.subscription_end) : 'مفتوح'}${remaining}</p>
+                    <p class="text-xs text-gray-400">لتجديد الاشتراك أو تغيير التخصص تواصل مع إدارة البرنامج.</p>
+                </div>
+            </div>
+        `;
+    }
+
+    async saveClinicSettings(event) {
+        event.preventDefault();
+        const f = new FormData(event.target);
+        try {
+            const rows = await pgFetch(`clinics?id=eq.${this.profile.clinic_id}`, {
+                method: 'PATCH',
+                body: { name: f.get('name'), phone: f.get('phone') || null, email: f.get('email') || null, address: f.get('address') || null },
+                accessToken: this.token,
+                extraHeaders: { 'Prefer': 'return=representation' },
+            });
+            if (!rows || !rows.length) throw new Error('لا توجد صلاحية لتعديل بيانات العيادة. شغّل ملف update_01.sql في Supabase.');
+            this.clinic = { ...this.clinic, ...rows[0] };
+            showMessage('تم حفظ بيانات العيادة', 'success');
+            this.render();
         } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
     }
 
@@ -1147,8 +1388,11 @@ class ClinicApp {
                     <button data-act="extend" data-months="1" data-id="${c.id}" class="admin-act text-xs bg-green-600 text-white px-3 py-1.5 rounded-lg">+ شهر</button>
                     <button data-act="extend" data-months="3" data-id="${c.id}" class="admin-act text-xs bg-green-600 text-white px-3 py-1.5 rounded-lg">+ 3 شهور</button>
                     <button data-act="extend" data-months="12" data-id="${c.id}" class="admin-act text-xs bg-green-600 text-white px-3 py-1.5 rounded-lg">+ سنة</button>
+                    <button data-act="edit" data-id="${c.id}" class="admin-act text-xs bg-blue-600 text-white px-3 py-1.5 rounded-lg">✏️ تعديل</button>
                     <button data-act="toggle" data-id="${c.id}" class="admin-act text-xs ${c.is_active === false ? 'bg-blue-600' : 'bg-gray-500'} text-white px-3 py-1.5 rounded-lg">${c.is_active === false ? '▶️ تفعيل' : '⏸️ إيقاف'}</button>
+                    <button data-act="cancel" data-id="${c.id}" class="admin-act text-xs bg-red-600 text-white px-3 py-1.5 rounded-lg">⛔ إلغاء الاشتراك</button>
                 </div>
+                <div class="admin-edit-slot" data-slot="${c.id}"></div>
             </div>`;
         }).join('') : '<p class="text-gray-400 text-center py-8">لا توجد عيادات بعد</p>';
         box.querySelectorAll('.admin-act').forEach(btn => btn.addEventListener('click', () => this.adminAction(btn)));
@@ -1168,12 +1412,54 @@ class ClinicApp {
             }
             end = addMonthsYMD(base, parseInt(btn.dataset.months, 10));
             active = true;
+        } else if (btn.dataset.act === 'edit') {
+            this.showAdminEditForm(c);
+            return;
+        } else if (btn.dataset.act === 'cancel') {
+            if (!confirm('إلغاء اشتراك "' + c.name + '"؟ العيادة هتتقفل فورًا ومش هتقدر تدخل.')) return;
+            const y = new Date(); y.setHours(0, 0, 0, 0); y.setDate(y.getDate() - 1);
+            end = toYMD(y);
+            active = false;
         } else {
             active = !active;
         }
         try {
             await pgRpc('admin_set_subscription', { p_clinic_id: c.id, p_end: end, p_active: active }, this.token);
             showMessage('تم التحديث', 'success');
+            this.loadAdmin();
+        } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
+    }
+
+    showAdminEditForm(c) {
+        const slot = document.querySelector(`.admin-edit-slot[data-slot="${c.id}"]`);
+        if (!slot) return;
+        const opts = [['obgyn', '🤰 نساء وتوليد'], ['cardiology', '❤️ أمراض القلب'], ['oncology', '🎗️ الأورام'], ['diabetes_hypertension', '💊 السكر والضغط'], ['general', '🏥 عيادة عامة']];
+        const cur = c.specialty === 'chronic' ? 'diabetes_hypertension' : c.specialty;
+        slot.innerHTML = `
+            <form class="admin-edit-form space-y-2 mt-3 bg-gray-50 p-3 rounded-lg">
+                <input name="name" value="${esc(c.name)}" required placeholder="اسم العيادة" class="w-full px-3 py-2 border rounded-lg text-sm">
+                <select name="specialty" class="w-full px-3 py-2 border rounded-lg text-sm">
+                    ${opts.map(([v, l]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`).join('')}
+                </select>
+                <label class="text-xs text-gray-500">نهاية الاشتراك (اتركه فاضي = بدون تاريخ انتهاء)</label>
+                <input name="end" type="date" value="${esc(c.subscription_end || '')}" class="w-full px-3 py-2 border rounded-lg text-sm">
+                <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="active" ${c.is_active === false ? '' : 'checked'}> العيادة مفعّلة</label>
+                <div class="flex gap-2">
+                    <button type="submit" class="flex-1 bg-blue-600 text-white py-2 rounded-lg text-sm">حفظ</button>
+                    <button type="button" class="admin-edit-cancel flex-1 bg-gray-200 text-gray-700 py-2 rounded-lg text-sm">إغلاق</button>
+                </div>
+            </form>`;
+        slot.querySelector('.admin-edit-cancel').addEventListener('click', () => { slot.innerHTML = ''; });
+        slot.querySelector('.admin-edit-form').addEventListener('submit', (e) => this.adminSaveEdit(e, c));
+    }
+
+    async adminSaveEdit(event, c) {
+        event.preventDefault();
+        const f = new FormData(event.target);
+        try {
+            await pgRpc('admin_update_clinic', { p_clinic_id: c.id, p_name: f.get('name'), p_specialty: f.get('specialty') }, this.token);
+            await pgRpc('admin_set_subscription', { p_clinic_id: c.id, p_end: f.get('end') || null, p_active: f.get('active') === 'on' }, this.token);
+            showMessage('تم حفظ التعديلات', 'success');
             this.loadAdmin();
         } catch (e) { showMessage('خطأ: ' + e.message, 'error'); }
     }
@@ -1274,7 +1560,9 @@ class ClinicApp {
         const pageTitle = cp === 'dashboard' ? 'لوحة التحكم'
             : (cp === 'patients' || cp === 'patient-detail') ? 'إدارة المرضى'
             : cp === 'appointments' ? 'المواعيد'
-            : cp === 'invoices' ? 'الفواتير' : '';
+            : cp === 'invoices' ? 'الفواتير'
+            : cp === 'reports' ? 'التقارير'
+            : cp === 'settings' ? 'إعدادات العيادة' : '';
 
         app.innerHTML = `
             <div class="flex flex-col h-[100dvh] overflow-hidden">
@@ -1308,6 +1596,7 @@ class ClinicApp {
                             ${navBtn('patients', '👥', 'المرضى', ['patients', 'patient-detail'].includes(cp))}
                             ${navBtn('appointments', '📅', 'المواعيد', cp === 'appointments')}
                             ${navBtn('invoices', '💰', 'الفواتير', cp === 'invoices')}
+                            ${this.profile.role === 'admin' ? navBtn('reports', '📈', 'التقارير', cp === 'reports') + navBtn('settings', '⚙️', 'إعدادات العيادة', cp === 'settings') : ''}
                         </nav>
                         <div class="p-4 border-t border-gray-100">
                             <div class="flex items-center gap-3 mb-3">
@@ -1399,6 +1688,8 @@ class ClinicApp {
         if (apptForm) apptForm.addEventListener('submit', (e) => this.createAppointment(e));
         const invoiceForm = document.getElementById('invoice-form');
         if (invoiceForm) invoiceForm.addEventListener('submit', (e) => this.createInvoice(e));
+        const settingsForm = document.getElementById('settings-form');
+        if (settingsForm) settingsForm.addEventListener('submit', (e) => this.saveClinicSettings(e));
         const searchBox = document.getElementById('patient-search-box');
         if (searchBox) searchBox.addEventListener('input', (e) => this.filterPatients(e.target.value));
     }
@@ -1409,6 +1700,8 @@ class ClinicApp {
             case 'appointments': return this.renderAppointmentsPage();
             case 'patient-detail': return this.renderPatientDetailPage();
             case 'invoices': return this.renderInvoicesPage();
+            case 'reports': return this.renderReportsPage();
+            case 'settings': return this.renderSettingsPage();
             default: return this.renderDashboard();
         }
     }
@@ -1536,7 +1829,8 @@ class ClinicApp {
                     </div>
                 </div>
                 <div class="lg:col-span-2">
-                    <h2 class="font-bold text-gray-800 mb-4">المواعيد</h2>
+                    <h2 class="font-bold text-gray-800 mb-3">المواعيد</h2>
+                    <div id="appt-tabs" class="flex flex-wrap gap-2 mb-4"></div>
                     <div id="appointments-list"></div>
                 </div>
             </div>
